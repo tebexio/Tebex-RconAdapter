@@ -19,15 +19,24 @@ public class ArkRconTests
     }
 
     [Fact]
+    [Trait(Requirements.Trait, Requirements.ARK_001)]
     public void SurvivesArkServerRestart()
     {
         AssertHarnessPasses("restart");
     }
 
     [Fact]
+    [Trait(Requirements.Trait, Requirements.ARK_002)]
     public void DeliversPackagesPromptlyWhilePollingPlayerList()
     {
         AssertHarnessPasses("delivery");
+    }
+
+    [Fact]
+    [Trait(Requirements.Trait, Requirements.RETRY_011)]
+    public void StartupRetry_ConnectsOnceGameServerComesOnline()
+    {
+        AssertHarnessPasses("startup-retry");
     }
 
     private void AssertHarnessPasses(string scenario)

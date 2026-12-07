@@ -1,5 +1,6 @@
 ﻿using Tebex.Adapters;
 using Tebex.API;
+using Tebex.RCON;
 using Tebex.RCON.Protocol;
 using Tebex.Util;
 
@@ -10,6 +11,8 @@ var startupHost = "";
 var startupPort = "";
 var startupPass = "";
 var startupDebug = "false";
+bool? startupAutoRetry = null;
+int? startupRetryInterval = null;
 
 // Set up handler for exit so plugin events are emptied on any exit
 AppDomain.CurrentDomain.ProcessExit += TebexRconAdapter.OnProcessExit;
@@ -40,6 +43,29 @@ foreach (var arg in arguments)
         startupPass = arg.Split("--pass=")[1].Trim();
     }
 
+    else if (arg == "--rcon-auto-retry")
+    {
+        startupAutoRetry = true;
+    }
+
+    else if (arg.StartsWith("--rcon-auto-retry="))
+    {
+        startupAutoRetry = RconConnectRetry.ParseFlag(arg.Split("--rcon-auto-retry=")[1]);
+        if (startupAutoRetry == null)
+        {
+            Console.WriteLine($"Invalid value for --rcon-auto-retry: '{arg}'. Expected true or false.");
+        }
+    }
+
+    else if (arg.StartsWith("--rcon-retry-interval="))
+    {
+        startupRetryInterval = RconConnectRetry.ParseInterval(arg.Split("--rcon-retry-interval=")[1]);
+        if (startupRetryInterval == null)
+        {
+            Console.WriteLine($"Invalid value for --rcon-retry-interval: '{arg}'. Expected a number of seconds.");
+        }
+    }
+
     else if (arg.Contains("help")) // Stop on help, it will be printed later after we get env vars
     {
         break;
@@ -58,6 +84,20 @@ var envPort = Environment.GetEnvironmentVariable("RCON_ADAPTER_PORT");
 var envPass = Environment.GetEnvironmentVariable("RCON_ADAPTER_PASSWORD");
 var envDebug = Environment.GetEnvironmentVariable("RCON_ADAPTER_DEBUGMODE");
 var envIsService = Environment.GetEnvironmentVariable("RCON_ADAPTER_SERVICEMODE");
+var envAutoRetry = Environment.GetEnvironmentVariable("RCON_ADAPTER_AUTORETRY");
+var envRetryInterval = Environment.GetEnvironmentVariable("RCON_ADAPTER_RETRYINTERVAL");
+
+// Unset or unparseable env values fall back to the command line / config file
+var parsedEnvAutoRetry = RconConnectRetry.ParseFlag(envAutoRetry);
+var parsedEnvRetryInterval = RconConnectRetry.ParseInterval(envRetryInterval);
+if (!string.IsNullOrWhiteSpace(envAutoRetry) && parsedEnvAutoRetry == null)
+{
+    Console.WriteLine($"Ignoring invalid RCON_ADAPTER_AUTORETRY value '{envAutoRetry}'. Expected true or false.");
+}
+if (!string.IsNullOrWhiteSpace(envRetryInterval) && parsedEnvRetryInterval == null)
+{
+    Console.WriteLine($"Ignoring invalid RCON_ADAPTER_RETRYINTERVAL value '{envRetryInterval}'. Expected a number of seconds.");
+}
 
 // Prefer environment variables over program arguments
 if (envKey != null)
@@ -100,9 +140,13 @@ if (arguments.Contains("help"))
     Console.WriteLine(" --ip={serverIp}          The game server's IP address");
     Console.WriteLine(" --port={serverPort}      Port for RCON connections on the game server");
     Console.WriteLine(" --pass={password}        Password for your game server's RCON console");
+    Console.WriteLine(" --rcon-retry-interval={seconds}");
+    Console.WriteLine("                          Seconds before the first RCON connection retry (1-3600, default 5)");
     Console.WriteLine("");
     Console.WriteLine(Ansi.Purple("Startup flags: "));
     Console.WriteLine(" --debug                  Show debug logging while running");
+    Console.WriteLine(" --rcon-auto-retry        If the game server is offline at startup, keep retrying instead of");
+    Console.WriteLine("                          asking to re-enter RCON details");
     Console.WriteLine("");
     Console.WriteLine(Ansi.Purple("Environment Variables:"));
     Console.WriteLine(Ansi.Underline("These override any program arugments or configuration values."));
@@ -110,6 +154,8 @@ if (arguments.Contains("help"))
     Console.WriteLine($" - RCON_ADAPTER_HOST         {envHost ?? "unset"} ");
     Console.WriteLine($" - RCON_ADAPTER_PORT         {envPort ?? "unset"} ");
     Console.WriteLine($" - RCON_ADAPTER_PASSWORD     {envPass ?? "unset"} ");
+    Console.WriteLine($" - RCON_ADAPTER_AUTORETRY    {envAutoRetry ?? "unset"} ");
+    Console.WriteLine($" - RCON_ADAPTER_RETRYINTERVAL {envRetryInterval ?? "unset"} ");
     Console.WriteLine("");
     return;
 }
@@ -121,54 +167,57 @@ if (arguments.Contains("--debug"))
 
 // Initialize the adapter's protocol and plugin type, then the API will initialize and boot the adapter.
 adapter.SetStartupArguments(startupKey, startupHost, startupPort, startupPass, startupDebug);
+adapter.SetConnectRetryOptions(startupAutoRetry, parsedEnvAutoRetry, startupRetryInterval, parsedEnvRetryInterval,
+    envIsService == "true");
 TebexApi.Instance.InitAdapter(adapter);
 
-// Transition to command line input
-while (true)
-{
-    // When running as a service, trying to accept input will cause this to run indefinitely. In service mode
-    // the adapter creates threads for its needed processes, so here we just wait.
-    if (envIsService == "true")
+// Transition to command line input. The adapter's timers run on their own threads; this thread only reads commands.
+var stopReason = ConsoleCommandLoop.Run(Console.In, envIsService == "true",
+    () => Console.Write(Ansi.Blue("Tebex>> ")),
+    input =>
     {
-        Thread.Sleep(1000);
-        continue;
-    }
-    
-    Console.Write(Ansi.Blue("Tebex>> "));
-    var input = Console.ReadLine();
-
-    if (string.IsNullOrEmpty(input)) continue;
-    if (input == "exit") return;
-
-    if (input == "clear" || input == "cls")
-    {
-        Console.Clear(); 
-        continue;
-    }
-    
-    if (input.StartsWith("tebex."))
-    {
-        adapter.HandleTebexCommand(input);
-        continue;
-    }
-    
-    // Pass through any input to the underlying RCON connection
-    RconConnection rcon = adapter.GetRcon();
-    if (rcon.Polls()) // polling connections will continually output received data to log, so we won't try to receive next and get stuck.
-    {
-        var command = rcon.Send(input);
-        adapter.LogInfo(command.ToString());
-    }
-    else //non-polling connections we can sequentially send and receive packets
-    {
-        RconPacket command, response;
-        lock (rcon.SyncRoot)
+        if (input == "clear" || input == "cls")
         {
-            command = rcon.Send(input);
-            response = rcon.ReceiveNext();
+            Console.Clear();
+            return;
         }
-        
-        adapter.LogInfo(command.ToString());
-        adapter.LogInfo(response.ToString());
-    }
+
+        if (input.StartsWith("tebex."))
+        {
+            adapter.HandleTebexCommand(input);
+            return;
+        }
+
+        // Pass through any input to the underlying RCON connection
+        RconConnection rcon = adapter.GetRcon();
+        if (rcon.Polls()) // polling connections will continually output received data to log, so we won't try to receive next and get stuck.
+        {
+            var command = rcon.Send(input);
+            adapter.LogInfo(command.ToString());
+        }
+        else //non-polling connections we can sequentially send and receive packets
+        {
+            RconPacket command, response;
+            lock (rcon.SyncRoot)
+            {
+                command = rcon.Send(input);
+                response = rcon.ReceiveNext();
+            }
+
+            adapter.LogInfo(command.ToString());
+            adapter.LogInfo(response.ToString());
+        }
+    });
+
+if (stopReason == ConsoleCommandLoop.StopReason.Exit)
+{
+    return;
 }
+
+if (stopReason == ConsoleCommandLoop.StopReason.EndOfInput)
+{
+    adapter.LogInfo("Console input closed, so console commands are unavailable. The adapter keeps running; stop the process or press Ctrl+C to exit.");
+}
+
+// Service mode or no console: keep the process alive for the adapter's threads without using any CPU.
+Thread.Sleep(Timeout.Infinite);

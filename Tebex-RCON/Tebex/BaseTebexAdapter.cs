@@ -185,6 +185,18 @@ namespace Tebex.Adapters
             public int RconPort = 27805;
             public string RconPassword = "";
             
+            /// <summary>
+            /// If true, when the RCON server can't be reached at startup, keep retrying instead of asking the user to
+            /// re-enter their RCON details. Retrying also happens automatically when the console isn't interactive.
+            /// </summary>
+            public bool RconAutoRetry = false;
+
+            /// <summary>
+            /// Seconds to wait before the first RCON connection retry. The wait doubles after each failure, up to 60
+            /// seconds or this value if it's larger. Allowed range is 1-3600.
+            /// </summary>
+            public int RconRetryInterval = 5;
+            
             #endregion
         }
         
