@@ -31,8 +31,11 @@ public static class ArkRestartHarness
                 case "delivery":
                     ConcurrentDeliveryScenario();
                     break;
+                case "startup-retry":
+                    StartupRetryScenario();
+                    break;
                 default:
-                    Console.Error.WriteLine("usage: <restart|delivery>");
+                    Console.Error.WriteLine("usage: <restart|delivery|startup-retry>");
                     return 2;
             }
         }
@@ -166,6 +169,92 @@ public static class ArkRestartHarness
     /// <summary>
     /// Sets up the adapter the same way Init() does after the Tebex API has validated the store, minus the web calls.
     /// </summary>
+    /// <summary>
+    /// The game server is offline when the adapter starts, as in the Partner Success report. The adapter's startup
+    /// retry (the path taken instead of the "re-enter your RCON information" prompt) must keep trying, survive the
+    /// server resetting its first connection while booting, connect once the server is up, and leave a working
+    /// connection: player list polling and package delivery work afterwards.
+    /// </summary>
+    private static void StartupRetryScenario()
+    {
+        using var server = new FakeArkRconServer();
+        var adapter = CreateAdapter(server);
+
+        // Close the port before the adapter's first attempt, reopen it after 6s, and reset the first connection after
+        // that like a server that is still booting.
+        var downtime = TimeSpan.FromSeconds(6);
+        var restart = Task.Run(() => server.Restart(downtime, resetConnectionsAfterRestart: 1));
+        WaitFor(() => !CanConnect(server.Port), TimeSpan.FromSeconds(5), "the fake server's port to close");
+        Log("--- Game server offline; starting the adapter's startup retry (interval 1s) ---");
+
+        var retry = typeof(TebexRconAdapter).GetMethod("RetryRconConnection", BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new HarnessFailure("RetryRconConnection not found");
+        var timer = Stopwatch.StartNew();
+        var connected = (bool)retry.Invoke(adapter, new object[] { 1 })!;
+        timer.Stop();
+        restart.Wait();
+
+        if (!connected)
+        {
+            throw new HarnessFailure("startup retry returned false (cancelled) instead of connecting");
+        }
+        Log($"Startup retry connected after {timer.Elapsed.TotalSeconds:F1}s");
+        if (timer.Elapsed < downtime - TimeSpan.FromSeconds(1))
+        {
+            throw new HarnessFailure($"connected after {timer.Elapsed.TotalSeconds:F1}s, before the server was up");
+        }
+        if (timer.Elapsed > downtime + TimeSpan.FromSeconds(20))
+        {
+            throw new HarnessFailure($"took {timer.Elapsed.TotalSeconds:F1}s to connect after the server came up");
+        }
+        if (server.ResetConnections != 1)
+        {
+            throw new HarnessFailure($"expected the booting server to reset 1 connection, saw {server.ResetConnections}");
+        }
+        if (server.SuccessfulAuths != 1)
+        {
+            throw new HarnessFailure($"expected exactly 1 successful authentication, saw {server.SuccessfulAuths}");
+        }
+
+        var polls = server.ListPlayersRequests;
+        WaitFor(() => server.ListPlayersRequests > polls, TimeSpan.FromSeconds(15), "player list polling on the new connection");
+        Log("Player list polling works on the new connection");
+        DeliverOnlineCommand(adapter, "GiveItemToPlayer startup");
+    }
+
+    private static bool CanConnect(int port)
+    {
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            return client.ConnectAsync("127.0.0.1", port).Wait(TimeSpan.FromMilliseconds(500)) && client.Connected;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Creates an adapter configured for <paramref name="server"/> with the ARK plugin loaded, but not connected.
+    /// </summary>
+    private static TebexRconAdapter CreateAdapter(FakeArkRconServer server)
+    {
+        var adapter = new TebexRconAdapter();
+        BaseTebexAdapter.PluginConfig = new BaseTebexAdapter.TebexConfig
+        {
+            AutoReportingEnabled = false, // don't send plugin events to Tebex from tests
+            DebugMode = false,
+            RconIp = "127.0.0.1",
+            RconPort = server.Port,
+            RconPassword = FakeArkRconServer.Password,
+        };
+        SetPrivate(adapter, "_logger", TextWriter.Null); // adapter already echoes logs to the console
+        typeof(BaseTebexAdapter).GetProperty("Instance")!.SetValue(null, adapter);
+        SetPrivate(adapter, "_plugin", new ArkPlugin(adapter)); // starts the 5 second listplayers timer, like in production
+        return adapter;
+    }
+
     private static (TebexRconAdapter, ArkPlugin) BootAdapter(FakeArkRconServer server)
     {
         var adapter = new TebexRconAdapter();

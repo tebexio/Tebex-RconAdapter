@@ -62,6 +62,13 @@ You can configure the RCON adapter directly from the command line with these arg
 --pass={password}        Password for your game server's RCON console
 
 --debug                  Show debug logging while running
+
+--rcon-auto-retry        If the game server is offline at startup, keep retrying
+                         instead of asking to re-enter your RCON details.
+                         Also accepts --rcon-auto-retry=true / --rcon-auto-retry=false
+
+--rcon-retry-interval={seconds}
+                         Seconds before the first RCON connection retry (1-3600, default 5)
 ```
 
 ### Environment Variables
@@ -74,6 +81,8 @@ Available environment variables:
 - RCON_ADAPTER_HOST        
 - RCON_ADAPTER_PORT         
 - RCON_ADAPTER_PASSWORD
+- RCON_ADAPTER_AUTORETRY      (`true`/`false`, see [Waiting for the game server](#waiting-for-the-game-server))
+- RCON_ADAPTER_RETRYINTERVAL  (seconds, 1-3600)
 
 ### Config File
 A configuration file `tebex-config.json` will be created on first startup. Below is a sample configuration. The app will begin a guided wizard to generate the appropriate config for you.
@@ -83,10 +92,55 @@ A configuration file `tebex-config.json` will be created on first startup. Below
   "SecretKey": "YOUR_TEBEX_SECRET_KEY",
   "RconIp": "127.0.0.1",
   "RconPort": 25565,
-  "RconPassword": "YOUR_RCON_PASSWORD"
+  "RconPassword": "YOUR_RCON_PASSWORD",
+  "RconAutoRetry": false,
+  "RconRetryInterval": 5
 }
 ```
 
+Config files created by older versions don't contain `RconAutoRetry` or `RconRetryInterval`. Add them by hand if you
+want to change them; when missing, the defaults shown above are used.
+
+### Waiting for the game server
+
+If the adapter can't reach your RCON server when it starts (for example the game server is still booting), it normally
+asks: `Would you like to re-enter your RCON server information? [Y/N]`.
+
+To keep retrying instead, enable automatic retry with any one of:
+- `"RconAutoRetry": true` in `tebex-config.json`
+- the `--rcon-auto-retry` command line flag
+- the `RCON_ADAPTER_AUTORETRY=true` environment variable
+
+The prompt is also skipped automatically, and the adapter retries, whenever nobody could answer it: when console input
+isn't interactive (systemd services, Docker without `-it`, piped input) or when `RCON_ADAPTER_SERVICEMODE=true` is set.
+
+While retrying, the adapter waits `RconRetryInterval` seconds (default 5) before the first retry and doubles the wait
+after each failure, up to 60 seconds (or your interval, if it's longer than 60). Every attempt and its error is logged.
+It retries until it connects; press `Ctrl+C` to stop (press it again to quit immediately if an attempt is stuck
+waiting on the network). Wrong RCON credentials are retried too, so check the logged error if it never connects.
+
+For these retry options, environment variables take precedence over command line arguments, which take precedence
+over the config file. Command line and environment values are not written back to `tebex-config.json`.
+
+
+### Running without a console
+
+When console input is closed (for example Docker without `-i`, or stdin redirected from `/dev/null`), the adapter logs
+`Console input closed, so console commands are unavailable` and keeps running without using any CPU while idle. Stop
+the process to exit.
+
+## Running Tests
+
+Tests live in `Tebex-RCON.Tests` (part of `Tebex-RCON.sln`, targets .NET 10) and are tagged with the requirement they
+cover (see `Requirements.cs`). A traceability test fails if any test has no requirement or any requirement has no test.
+
+```
+dotnet test Tebex-RCON.sln
+dotnet test Tebex-RCON.sln --filter Requirement=RETRY_001
+```
+
+The ARK and startup retry tests run the adapter against a fake ARK RCON server in a child process and take about a
+minute and a half.
 
 ## Contributions
 We welcome contributions from the community. Please refer to the `CONTRIBUTING.md` file for more details. By submitting code to us, you agree to the terms set out in the `CONTRIBUTING.md` file

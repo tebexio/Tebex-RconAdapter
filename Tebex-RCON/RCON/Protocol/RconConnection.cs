@@ -159,6 +159,14 @@ public class RconConnection
     }
 
     /// <summary>
+    /// Closes this connection so it can be discarded, e.g. before a fresh connection attempt.
+    /// </summary>
+    public void Close()
+    {
+        CloseConnection();
+    }
+
+    /// <summary>
     /// Closes and cleans up RCON connection info.
     /// </summary>
     protected virtual void CloseConnection()

@@ -2,6 +2,7 @@
 using Newtonsoft.Json;
 using Tebex.API;
 using Tebex.Plugins;
+using Tebex.RCON;
 using Tebex.RCON.Protocol;
 using Tebex.Triage;
 using Tebex.Util;
@@ -26,7 +27,7 @@ namespace Tebex.Adapters
             {"Conan Exiles", typeof(ConanExilesPlugin)},
         };
         
-        public const string Version = "1.1.2";
+        public const string Version = "1.1.3";
         private const string ConfigFilePath = "./tebex-config.json";
         
         private RconPlugin? _plugin;
@@ -35,6 +36,14 @@ namespace Tebex.Adapters
         private static bool _isReady = false;
 
         private TebexConfig? _startupConfig;
+        
+        // Startup RCON retry overrides from command line / environment. Kept separate from PluginConfig so they apply
+        // whichever config source is used, and are never written back to the config file.
+        private bool? _cliAutoRetry;
+        private bool? _envAutoRetry;
+        private int? _cliRetryInterval;
+        private int? _envRetryInterval;
+        private bool _serviceMode;
         
         /// <summary>
         /// Gets the RconConnection instance through which commands can be sent.  This is available after Init().
@@ -119,15 +128,7 @@ namespace Tebex.Adapters
                      * When a plugin is available, it may override CreateRconConnection to implement a different RCON protocol (BattleNet, Websocket, etc.)
                      * Otherwise we assume a basic RCON connection implementing the Minecraft protocol. The connection is not actually made until Connect() is called.
                      */
-                    if (_plugin != null)
-                    {
-                        _rcon = _plugin.CreateRconConnection(PluginConfig.RconIp, PluginConfig.RconPort, PluginConfig.RconPassword);                        
-                    }
-                    else
-                    {
-                        _rcon = new RconConnection(this, PluginConfig.RconIp, PluginConfig.RconPort,
-                            PluginConfig.RconPassword);
-                    }
+                    _rcon = CreateRconConnection();
                     
                     LogInfo(Ansi.Yellow($"Connecting to RCON server at {PluginConfig.RconIp}:{PluginConfig.RconPort} using {_rcon.GetType().Name}..."));
                     Tuple<bool, string> connectResult = _rcon.Connect(); // returns success or false and an error message
@@ -136,21 +137,40 @@ namespace Tebex.Adapters
                     {
                         LogError(Error($"{connectResult.Item2}. Check that your RCON connection parameters are correct, and try again."));
 
-                        Console.Write(Warn("Would you like to re-enter your RCON server information? [Y/N]: "));
-                        var doInitiateSetup = Console.ReadLine();
-                        if (string.IsNullOrEmpty(doInitiateSetup) || doInitiateSetup.ToLower().Equals("n"))
+                        // Unattended runs (option set, service mode, or no interactive console) can never answer the
+                        // prompt below, so keep retrying until the game server is reachable instead.
+                        var autoRetry = RconConnectRetry.ResolveFlag(PluginConfig.RconAutoRetry, _cliAutoRetry, _envAutoRetry);
+                        var skipReason = RconConnectRetry.GetSkipPromptReason(autoRetry, IsConsoleInputRedirected(), _serviceMode);
+                        if (skipReason != null)
                         {
-                            Environment.Exit(1);
-                            return;
-                            
+                            var interval = RconConnectRetry.ResolveInterval(PluginConfig.RconRetryInterval, _cliRetryInterval, _envRetryInterval);
+                            LogInfo(Warn($"Waiting for the RCON server at {PluginConfig.RconIp}:{PluginConfig.RconPort} to come online ({skipReason})."));
+                            if (!RetryRconConnection(interval))
+                            {
+                                LogInfo("Stopped retrying the RCON connection. Exiting.");
+                                Environment.Exit(1);
+                                return;
+                            }
                         }
-                        
-                        // User indicates they want to re-run setup. Start with RCON IP which will transition to prompt for port and password as well.
-                        GetUserRconIp();
-                        
-                        Console.WriteLine(Success("Configuration updated. Retrying..."));
-                        Init();
-                        return;
+                        else
+                        {
+                            LogInfo("Tip: set \"RconAutoRetry\": true in tebex-config.json, or start with --rcon-auto-retry, to keep retrying instead of being asked.");
+                            Console.Write(Warn("Would you like to re-enter your RCON server information? [Y/N]: "));
+                            var doInitiateSetup = Console.ReadLine();
+                            if (string.IsNullOrEmpty(doInitiateSetup) || doInitiateSetup.ToLower().Equals("n"))
+                            {
+                                Environment.Exit(1);
+                                return;
+
+                            }
+
+                            // User indicates they want to re-run setup. Start with RCON IP which will transition to prompt for port and password as well.
+                            GetUserRconIp();
+
+                            Console.WriteLine(Success("Configuration updated. Retrying..."));
+                            Init();
+                            return;
+                        }
                     }
 
                     // Setup timed functions. The command queue is checked frequently, but ProcessCommandQueue only
@@ -239,6 +259,8 @@ namespace Tebex.Adapters
                 _startupConfig.CacheLifetime = fileConfig.CacheLifetime;
                 _startupConfig.AutoReportingEnabled = fileConfig.AutoReportingEnabled;
                 _startupConfig.DisableOnlineCheck = fileConfig.DisableOnlineCheck;
+                _startupConfig.RconAutoRetry = fileConfig.RconAutoRetry;
+                _startupConfig.RconRetryInterval = fileConfig.RconRetryInterval;
                 
                 // If debug mode wasn't requested from env or command line, ensure we read
                 // the set value from the config file
@@ -249,6 +271,112 @@ namespace Tebex.Adapters
             }
         }
         
+        /// <summary>
+        /// Sets how a failed startup RCON connection is handled. This should be run before Init(). Null values mean
+        /// "not set" and fall back to the config file. Environment values take precedence over command line values.
+        /// </summary>
+        /// <param name="cliAutoRetry">--rcon-auto-retry</param>
+        /// <param name="envAutoRetry">RCON_ADAPTER_AUTORETRY</param>
+        /// <param name="cliRetryInterval">--rcon-retry-interval</param>
+        /// <param name="envRetryInterval">RCON_ADAPTER_RETRYINTERVAL</param>
+        /// <param name="serviceMode">RCON_ADAPTER_SERVICEMODE, which always retries since no one can answer a prompt.</param>
+        public void SetConnectRetryOptions(bool? cliAutoRetry, bool? envAutoRetry, int? cliRetryInterval,
+            int? envRetryInterval, bool serviceMode)
+        {
+            _cliAutoRetry = cliAutoRetry;
+            _envAutoRetry = envAutoRetry;
+            _cliRetryInterval = cliRetryInterval;
+            _envRetryInterval = envRetryInterval;
+            _serviceMode = serviceMode;
+        }
+
+        /// <summary>
+        /// Creates a new connection for the configured game server, using the plugin's protocol if one is loaded.
+        /// The connection is not made until Connect() is called.
+        /// </summary>
+        private RconConnection CreateRconConnection()
+        {
+            if (_plugin != null)
+            {
+                return _plugin.CreateRconConnection(PluginConfig.RconIp, PluginConfig.RconPort, PluginConfig.RconPassword);
+            }
+
+            return new RconConnection(this, PluginConfig.RconIp, PluginConfig.RconPort, PluginConfig.RconPassword);
+        }
+
+        /// <summary>
+        /// Keeps trying to connect to the RCON server until it succeeds or the user presses Ctrl+C. Each attempt uses a
+        /// fresh connection, as some protocols (websocket) can't reconnect with a failed client.
+        /// </summary>
+        /// <param name="intervalSeconds">Seconds before the first retry, see <see cref="RconConnectRetry.GetRetryDelay"/>.</param>
+        /// <returns>True once connected, false if the user cancelled.</returns>
+        private bool RetryRconConnection(int intervalSeconds)
+        {
+            using var cancellation = new CancellationTokenSource();
+            ConsoleCancelEventHandler onCancel = (sender, e) =>
+            {
+                // A second Ctrl+C falls through to the default handler and terminates the process, in case a connection
+                // attempt is stuck waiting on a network timeout.
+                if (cancellation.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                e.Cancel = true;
+                try
+                {
+                    cancellation.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // retry already finished
+                }
+            };
+
+            Console.CancelKeyPress += onCancel;
+            try
+            {
+                return RconConnectRetry.RetryUntilConnected(() =>
+                    {
+                        try
+                        {
+                            _rcon?.Close(); // release the previous failed attempt
+                        }
+                        catch (Exception)
+                        {
+                            // best effort, the connection was never usable
+                        }
+
+                        _rcon = CreateRconConnection();
+                        return _rcon.Connect();
+                    },
+                    intervalSeconds,
+                    message => LogInfo(Success(message)),
+                    message => LogInfo(Warn(message)),
+                    cancellation.Token);
+            }
+            finally
+            {
+                Console.CancelKeyPress -= onCancel;
+            }
+        }
+
+        /// <summary>
+        /// True if stdin is not an interactive console (systemd, Docker without -i, piped input). A prompt can never
+        /// be answered there.
+        /// </summary>
+        private static bool IsConsoleInputRedirected()
+        {
+            try
+            {
+                return Console.IsInputRedirected;
+            }
+            catch (Exception)
+            {
+                return true; // no usable console
+            }
+        }
+
         /// <summary>
         /// Reads or creates the configuration file for RCON Adapter
         /// </summary>
